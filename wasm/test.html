@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Praat Pitch Analysis (WASM)</title>
+<style>
+  body { font-family: sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; }
+  h1   { font-size: 1.4rem; }
+  .row { display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; margin: 1rem 0; }
+  label { font-size: .9rem; }
+  input[type=number] { width: 5rem; }
+  button { padding: .4rem .9rem; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  #status  { color: #666; font-size: .9rem; }
+  #canvas  { width: 100%; border: 1px solid #ccc; border-radius: 4px; display: none; }
+  #results { font-size: .8rem; max-height: 300px; overflow-y: auto; display: none; }
+  table    { border-collapse: collapse; width: 100%; }
+  th, td   { padding: .25rem .6rem; text-align: right; border-bottom: 1px solid #eee; }
+  th       { background: #f5f5f5; position: sticky; top: 0; }
+  td.voiced   { color: #1a7a1a; font-weight: bold; }
+  td.unvoiced { color: #999; }
+  #summary { margin: .5rem 0; font-size: .9rem; }
+</style>
+</head>
+<body>
+
+<h1>Praat Filtered-Autocorrelation Pitch Analysis</h1>
+
+<div class="row">
+  <input type="file" id="fileInput" accept="audio/*">
+  <label>Floor <input type="number" id="floor" value="50" min="10" max="500"> Hz</label>
+  <label>Ceiling <input type="number" id="ceiling" value="800" min="100" max="8000"> Hz</label>
+  <button id="analyseBtn" disabled>Analyse</button>
+</div>
+
+<p id="status">Loading WASM module…</p>
+<p id="summary"></p>
+
+<canvas id="canvas" height="220"></canvas>
+<div id="results"></div>
+
+<script src="pitch.js"></script>
+<script>
+// ── Module init ──────────────────────────────────────────────────────────────
+
+let M = null;
+let audioBuffer = null;
+
+PraatPitch().then(module => {
+    M = module;
+    setStatus('Ready. Load an audio file.');
+    document.getElementById('fileInput').disabled = false;
+}).catch(e => setStatus('Failed to load WASM: ' + e));
+
+// ── File loading ─────────────────────────────────────────────────────────────
+
+document.getElementById('fileInput').addEventListener('change', async e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    setStatus(`Decoding "${file.name}" …`);
+    document.getElementById('analyseBtn').disabled = true;
+
+    try {
+        const arrayBuf = await file.arrayBuffer();
+        // Web Audio API handles all browser-supported formats (WAV, MP3, AAC, …)
+        const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
+        audioBuffer = await ctx.decodeAudioData(arrayBuf);
+        await ctx.close();
+        setStatus(
+            `Loaded: ${audioBuffer.numberOfChannels}ch, ` +
+            `${audioBuffer.sampleRate} Hz, ` +
+            `${audioBuffer.duration.toFixed(3)} s`
+        );
+        document.getElementById('analyseBtn').disabled = !M;
+    } catch (err) {
+        setStatus('Error decoding audio: ' + err.message);
+    }
+});
+
+// ── Analysis ─────────────────────────────────────────────────────────────────
+
+document.getElementById('analyseBtn').addEventListener('click', () => {
+    if (!M || !audioBuffer) return;
+    const floor   = parseFloat(document.getElementById('floor').value)   || 50;
+    const ceiling = parseFloat(document.getElementById('ceiling').value) || 800;
+    runAnalysis(floor, ceiling);
+});
+
+function runAnalysis(pitchFloor, pitchCeiling) {
+    setStatus('Analysing…');
+
+    // Mix to mono float32
+    const sr = audioBuffer.sampleRate;
+    const n  = audioBuffer.length;
+    const mono = new Float32Array(n);
+    for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
+        const ch = audioBuffer.getChannelData(c);
+        for (let i = 0; i < n; i++) mono[i] += ch[i];
+    }
+    if (audioBuffer.numberOfChannels > 1) {
+        const inv = 1 / audioBuffer.numberOfChannels;
+        for (let i = 0; i < n; i++) mono[i] *= inv;
+    }
+
+    // ── Copy into WASM heap ──────────────────────────────────────────────────
+    const samplesPtr = M._malloc(n * 4);
+    M.HEAPF32.set(mono, samplesPtr >>> 2);
+
+    const pTimes    = M._malloc(4);
+    const pHz       = M._malloc(4);
+    const pStrength = M._malloc(4);
+
+    const nFrames = M._praat_pitch_analyse(
+        samplesPtr, n, sr,
+        pitchFloor, pitchCeiling,
+        pTimes, pHz, pStrength
+    );
+
+    if (nFrames < 0) {
+        setStatus('Pitch analysis failed.');
+        M._free(samplesPtr); M._free(pTimes); M._free(pHz); M._free(pStrength);
+        return;
+    }
+
+    // ── Read results ─────────────────────────────────────────────────────────
+    const timesPtr    = M.HEAPU32[pTimes    >>> 2];
+    const hzPtr       = M.HEAPU32[pHz       >>> 2];
+    const strengthPtr = M.HEAPU32[pStrength >>> 2];
+
+    const times    = Array.from(M.HEAPF64.subarray(timesPtr    >>> 3, (timesPtr    >>> 3) + nFrames));
+    const hz       = Array.from(M.HEAPF64.subarray(hzPtr       >>> 3, (hzPtr       >>> 3) + nFrames));
+    const strength = Array.from(M.HEAPF64.subarray(strengthPtr >>> 3, (strengthPtr >>> 3) + nFrames));
+
+    // ── Free ─────────────────────────────────────────────────────────────────
+    M._pitch_free(timesPtr); M._pitch_free(hzPtr); M._pitch_free(strengthPtr);
+    M._free(pTimes); M._free(pHz); M._free(pStrength); M._free(samplesPtr);
+
+    // ── Summary ──────────────────────────────────────────────────────────────
+    const voiced = hz.filter(f => f > 0);
+    const summary = document.getElementById('summary');
+    if (voiced.length > 0) {
+        const mean = voiced.reduce((a, b) => a + b, 0) / voiced.length;
+        const min  = Math.min(...voiced);
+        const max  = Math.max(...voiced);
+        summary.textContent =
+            `${nFrames} frames · ${voiced.length} voiced · ` +
+            `pitch ${min.toFixed(0)}–${max.toFixed(0)} Hz · mean ${mean.toFixed(0)} Hz`;
+    } else {
+        summary.textContent = `${nFrames} frames · no voiced frames detected`;
+    }
+
+    setStatus(`Done (${nFrames} frames).`);
+    drawPlot(times, hz, pitchFloor, pitchCeiling, audioBuffer.duration);
+    drawTable(times, hz, strength);
+}
+
+// ── Canvas plot ───────────────────────────────────────────────────────────────
+
+function drawPlot(times, hz, floor, ceiling, duration) {
+    const canvas = document.getElementById('canvas');
+    canvas.style.display = 'block';
+    // Make the canvas pixel-match its CSS width
+    canvas.width = canvas.offsetWidth;
+    const W = canvas.width, H = canvas.height;
+    const ctx = canvas.getContext('2d');
+
+    const PAD = { top: 20, right: 20, bottom: 30, left: 50 };
+    const pw = W - PAD.left - PAD.right;
+    const ph = H - PAD.top  - PAD.bottom;
+
+    ctx.clearRect(0, 0, W, H);
+
+    // Background
+    ctx.fillStyle = '#fafafa';
+    ctx.fillRect(PAD.left, PAD.top, pw, ph);
+
+    // Grid lines (Hz)
+    ctx.strokeStyle = '#ddd';
+    ctx.lineWidth = 1;
+    ctx.fillStyle = '#999';
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'right';
+    const hzStep = ceiling <= 300 ? 50 : ceiling <= 600 ? 100 : 200;
+    for (let f = Math.ceil(floor / hzStep) * hzStep; f < ceiling; f += hzStep) {
+        const y = PAD.top + ph * (1 - (f - floor) / (ceiling - floor));
+        ctx.beginPath(); ctx.moveTo(PAD.left, y); ctx.lineTo(PAD.left + pw, y); ctx.stroke();
+        ctx.fillText(f, PAD.left - 5, y + 4);
+    }
+
+    // Time axis
+    ctx.strokeStyle = '#ccc';
+    const tStep = duration <= 1 ? 0.1 : duration <= 5 ? 0.5 : 1;
+    ctx.fillStyle = '#999'; ctx.textAlign = 'center';
+    for (let t = 0; t <= duration; t = Math.round((t + tStep) * 100) / 100) {
+        const x = PAD.left + pw * (t / duration);
+        ctx.beginPath(); ctx.moveTo(x, PAD.top + ph); ctx.lineTo(x, PAD.top + ph + 4); ctx.stroke();
+        ctx.fillText(t.toFixed(1), x, PAD.top + ph + 16);
+    }
+
+    // Axes labels
+    ctx.fillStyle = '#555'; ctx.font = '12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Time (s)', PAD.left + pw / 2, H - 2);
+    ctx.save();
+    ctx.translate(12, PAD.top + ph / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillText('Hz', 0, 0);
+    ctx.restore();
+
+    // Border
+    ctx.strokeStyle = '#bbb'; ctx.lineWidth = 1;
+    ctx.strokeRect(PAD.left, PAD.top, pw, ph);
+
+    // Pitch dots
+    for (let i = 0; i < times.length; i++) {
+        if (hz[i] <= 0) continue;
+        const x = PAD.left + pw * (times[i] / duration);
+        const y = PAD.top + ph * (1 - (hz[i] - floor) / (ceiling - floor));
+        ctx.beginPath();
+        ctx.arc(x, y, 2.5, 0, 2 * Math.PI);
+        ctx.fillStyle = `hsl(${120 * (1 - (hz[i] - floor) / (ceiling - floor))}, 70%, 40%)`;
+        ctx.fill();
+    }
+}
+
+// ── Results table ─────────────────────────────────────────────────────────────
+
+function drawTable(times, hz, strength) {
+    const div = document.getElementById('results');
+    div.style.display = 'block';
+
+    const rows = times.map((t, i) => {
+        const voiced = hz[i] > 0;
+        return `<tr>
+            <td>${t.toFixed(3)}</td>
+            <td class="${voiced ? 'voiced' : 'unvoiced'}">${voiced ? hz[i].toFixed(1) : '—'}</td>
+            <td>${strength[i].toFixed(3)}</td>
+        </tr>`;
+    }).join('');
+
+    div.innerHTML = `<table>
+        <thead><tr><th>Time (s)</th><th>Hz</th><th>Strength</th></tr></thead>
+        <tbody>${rows}</tbody>
+    </table>`;
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+function setStatus(msg) {
+    document.getElementById('status').textContent = msg;
+}
+</script>
+</body>
+</html>

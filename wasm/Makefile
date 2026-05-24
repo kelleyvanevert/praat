@@ -51,8 +51,10 @@ WASM_FLAGS := \
     -sWASM=1 \
     -sNO_EXIT_RUNTIME=1 \
     -sALLOW_MEMORY_GROWTH=1 \
+    -sMODULARIZE=1 \
+    -sEXPORT_NAME=PraatPitch \
     -sEXPORTED_FUNCTIONS='["_praat_pitch_analyse","_pitch_free","_malloc","_free"]' \
-    -sEXPORTED_RUNTIME_METHODS='["ccall","cwrap"]' \
+    -sEXPORTED_RUNTIME_METHODS='["ccall","cwrap","HEAPF32","HEAPF64","HEAP32","HEAPU32"]' \
     --no-entry
 
 # ---------------------------------------------------------------------------
